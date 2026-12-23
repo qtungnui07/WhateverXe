@@ -281,6 +281,7 @@ inline Ports parse(const void *data,size_t length,Family family,const uint8_t *i
                 if(c[25]==comboAUXSelector[i])comboAUXClaims[i]|=1U<<d;
         }
         if(d==PortCount){++r.unmapped;continue;}
+        if(displayAdapter(family)==DisplayAdapter::ADLP && d==1 && (type&0x1004)==0x1004 && u16(c)==0x0080 && (r.present&1) && r.port[0].internal() && r.port[0].dp())continue;
         if(r.present&(1U<<d)) {
             // Identical wire records carry no competing ownership. Preserve
             // every byte (including the native handle) when deciding equality.
