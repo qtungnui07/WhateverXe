@@ -45,6 +45,11 @@ bool allowed(void *vnode, bool executable) {
             XeDataPolicy::webKitGPU(signingIdentity(process),
                 platformBinary(process) != 0, signatureValid(process) != 0);
     }
+    if (client == XeDataPolicy::Client::WebKitMetal) {
+        return signingIdentity && platformBinary && signatureValid &&
+            XeDataPolicy::webKitMetal(signingIdentity(process),
+                platformBinary(process) != 0, signatureValid(process) != 0);
+    }
     // The native compiler exception is only needed on Sonoma and later.
     if (getKernelVersion() < KernelVersion::Sonoma) return false;
     auto image = executableVnode(process);

@@ -3,12 +3,15 @@
 #include <string.h>
 
 namespace XeDataPolicy {
-enum class Client { None, Compiler, WebKitGPU };
+enum class Client { None, Compiler, WebKitGPU, WebKitMetal };
 // Identity comes from the running process's kernel code-signing state, never
 // Info.plist, a basename, or caller-provided metadata. Safari updates and moves
 // must not require enumerating executable locations.
 inline bool webKitGPU(const char *identity, bool platformBinary, bool valid) {
     return platformBinary && valid && identity && !strcmp(identity, "com.apple.WebKit.GPU");
+}
+inline bool webKitMetal(const char *identity, bool platformBinary, bool valid) {
+    return platformBinary && valid && identity && (!strcmp(identity, "com.apple.WebKit.GPU") || !strcmp(identity, "com.apple.WebKit.WebContent"));
 }
 inline bool service(const char *path, Client client = Client::Compiler) {
     // Compiler access keeps its original exact-path contract. WebKit has no
@@ -47,7 +50,7 @@ inline Client clientForFile(const char *path, bool executable) {
     if (strncmp(path, metal, sizeof(metal)-1)) return Client::None;
     path += sizeof(metal)-1;
     return !strcmp(path, "AppleIntelTGLGraphicsMTLDriver") || !strcmp(path, "descriptor.dylib") ||
-        !strcmp(path, "impostor.dylib") || !strcmp(path, "libigdmd.dylib") ? Client::WebKitGPU : Client::None;
+        !strcmp(path, "impostor.dylib") || !strcmp(path, "libigdmd.dylib") || !strcmp(path, "CS") ? Client::WebKitMetal : Client::None;
 }
 inline bool readOnly(int mode) { return mode == 1; } // FREAD, no create/truncate/write flags.
 inline bool executeOnly(int prot, int flags) {
