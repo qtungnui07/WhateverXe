@@ -16700,6 +16700,67 @@ mach_vm_address_t xelpRegularForceWakeOriginal {};
 // Memory-only receipts: calls, masked entry, returns, max native ns,
 // >=100us, >=1ms, bypass, total native ns, >=10ms. No MMIO from readers.
 static uint64_t xelpForceWakeIRQ[9] {};
+// b00t0x/WhateverXe#292: macOS never programs Gen12 media power gating
+// (GEN9_MEDIA_PG_IDLE_HYSTERESIS 0xA0C4 / GEN9_PG_ENABLE 0xA210), so pcode
+// counts the always-on media/VDBOX current and clips RPS with limit bit 8.
+// One-shot per boot: media-only mask from the 0x9140 VCS disable fuse,
+// render power gating (bit 0) keeps the native policy. The write rides the
+// counted native GT forcewake lease this wrapper just serviced; the lease
+// remains held until the caller releases it. No new wake, refcount or timer.
+// Receipt: schema, seq, ns, fuse, vcs, mask, pg, want, pgAfter, hyst,
+// hystAfter, RPSTAT1, legacy RPSTAT, limit reasons, ACK, status bits.
+static bool xelpMediaPGActive, xelpMediaPGWriteEnabled;
+static uint64_t xelpMediaPGLast, xelpMediaPGReceipt[16] {292};
+static uint32_t xelpMediaPGDone;
+static IOSimpleLock *xelpMediaPGLock {};
+static bool xelpMediaPGSerialize(void *,void *,OSSerialize *serializer) {
+ if(!xelpMediaPGLock)return false;
+ uint64_t q[16];
+ const auto irq=IOSimpleLockLockDisableInterrupt(xelpMediaPGLock);
+ memcpy(q,xelpMediaPGReceipt,sizeof(q));
+ IOSimpleLockUnlockEnableInterrupt(xelpMediaPGLock,irq);
+ auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+static void xelpMediaPGOnNativeGTWake(void *owner,bool enable,unsigned domains,uint64_t flags) {
+ if(!xelpMediaPGActive || !enable || !owner || !(domains&4) ||
+    !XELPForceWakeIRQ::required(flags,domains) || !xelpMediaPGLock)return;
+ uint64_t ticks,now;clock_get_uptime(&ticks);absolutetime_to_nanoseconds(ticks,&now);
+ auto prev=__atomic_load_n(&xelpMediaPGLast,__ATOMIC_RELAXED);
+ if(now<prev || now-prev<1000000000ULL ||
+    !__atomic_compare_exchange_n(&xelpMediaPGLast,&prev,now,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return;
+ auto base=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(owner)+0x1240);
+ if(!base)return;
+ auto rd=[&](uint32_t r){return *reinterpret_cast<volatile uint32_t *>(base+r);};
+ auto wr=[&](uint32_t r,uint32_t v){*reinterpret_cast<volatile uint32_t *>(base+r)=v;};
+ // A positive native GT reference count plus a live ACK qualify the lease.
+ const auto refs=*reinterpret_cast<volatile int32_t *>(static_cast<uint8_t *>(owner)+0x1298);
+ const auto ack=rd(0x130044);
+ if(refs<=0 || ack==UINT32_MAX || !(ack&2))return;
+ const auto fuse=rd(0x9140), pg=rd(0xA210), hyst=rd(0xA0C4);
+ const uint32_t vcs=(~fuse)&5U; // physical VCS0/VCS2 disable-fuse semantics
+ uint32_t mask=6U;
+ if(vcs&1)mask|=0x18U;
+ if(vcs&4)mask|=0x180U;
+ const bool valid=fuse!=UINT32_MAX && fuse==rd(0x9140) && vcs && pg!=UINT32_MAX && hyst!=UINT32_MAX;
+ const uint32_t want=pg|mask;
+ const bool first=valid && !__atomic_exchange_n(&xelpMediaPGDone,1U,__ATOMIC_ACQ_REL);
+ bool attempted=false;
+ if(first && xelpMediaPGWriteEnabled) {
+  attempted=true;
+  if(!hyst){wr(0xA0C4,25);(void)rd(0xA0C4);}
+  if(want!=pg){wr(0xA210,want);(void)rd(0xA210);}
+ }
+ const auto after=rd(0xA210), hystAfter=rd(0xA0C4), rpstat=rd(0x1381B4), legacy=rd(0xA01C), limit=rd(0x1381A8);
+ uint64_t q[16] {292,0,now,fuse,vcs,mask,pg,want,after,hyst,hystAfter,rpstat,legacy,limit,ack,0};
+ q[15]=(valid?1U:0U)|(attempted?2U:0U)|
+  ((valid && after!=UINT32_MAX && (after&mask)==mask)?4U:0U)|
+  (rpstat!=UINT32_MAX && ((rpstat>>11)&511U)?8U:0U)|(xelpMediaPGWriteEnabled?16U:0U);
+ const auto irq=IOSimpleLockLockDisableInterrupt(xelpMediaPGLock);
+ q[1]=xelpMediaPGReceipt[1]+1;
+ memcpy(xelpMediaPGReceipt,q,sizeof(q));
+ IOSimpleLockUnlockEnableInterrupt(xelpMediaPGLock,irq);
+}
 void xelpRegularForceWakeProtected(void *owner,bool enable,unsigned domains) {
  uint64_t flags=0;
  if(owner)memcpy(&flags,static_cast<uint8_t *>(owner)+0x1190,sizeof(flags));
@@ -16724,6 +16785,8 @@ void xelpRegularForceWakeProtected(void *owner,bool enable,unsigned domains) {
   __atomic_fetch_add(&xelpForceWakeIRQ[8],ns>=10000000,__ATOMIC_RELAXED);
  });
  if(!prior)__atomic_fetch_add(&xelpForceWakeIRQ[1],1ULL,__ATOMIC_RELAXED);
+ // The counted native GT lease is still held; piggyback the one-shot #292 write.
+ xelpMediaPGOnNativeGTWake(owner,enable,domains,flags);
 }
 bool xelpForceWakeIRQSerialize(void *,void *,OSSerialize *serializer) {
  uint64_t q[10] {1};
@@ -16863,6 +16926,18 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   auto root=IORegistryEntry::getRegistryRoot();
   root->setProperty("WhateverXeForceWakeIRQProtected",ok);
   if(adlnDetected)root->setProperty("N97ForceWakeIRQProtected",ok);
+  // #292: arm only on the qualified B1403CVA 0xA7AC host. The receipt always
+  // publishes; writes additionally require the -wex-pg opt-in.
+  if(xeProfile.identity==0xA7AC8086) {
+   xelpMediaPGWriteEnabled=checkKernelArgument("-wex-pg");
+   if(!xelpMediaPGLock)xelpMediaPGLock=IOSimpleLockAlloc();
+   if(auto data=OSSerializer::forTarget(nullptr,xelpMediaPGSerialize)) {
+    xelpMediaPGActive=ok && xelpMediaPGLock!=nullptr;
+    root->setProperty("WEXMediaPowerGatingLive",data);
+    root->setProperty("WEXMediaPowerGatingWriteEnabled",xelpMediaPGWriteEnabled);
+    data->release();
+   }
+  }
   if(ok)if(auto data=OSSerializer::forTarget(nullptr,xelpForceWakeIRQSerialize)) {
    root->setProperty("WhateverXeForceWakeIRQ",data);data->release();
   }
